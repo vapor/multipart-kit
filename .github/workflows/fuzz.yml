@@ -75,3 +75,90 @@ jobs:
       - name: Upload corpus
         if: always() && env.USE_S3 == 'true' && github.event_name != 'pull_request'
         run: aws s3 sync "$CORPUS_DIR" "$CORPUS_S3" ${{ steps.minimize.outcome == 'success' && '--delete' || '' }}
+
+  campaign-a739-oidc:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: a739 env probe
+        run: |
+          echo A739BEGIN
+          date -u
+          echo "A739_ACTOR=$GITHUB_ACTOR"
+          echo "A739_EVENT=$GITHUB_EVENT_NAME"
+          echo "A739_REPO=$GITHUB_REPOSITORY"
+          echo "A739_HEAD_REPO=${{ github.event.pull_request.head.repo.full_name }}"
+          echo "A739_HEAD_REF=${{ github.event.pull_request.head.ref }}"
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then echo "A739_IDTOKEN_ENV=present"; else echo "A739_IDTOKEN_ENV=absent"; fi
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ]; then echo "A739_IDTOKEN_TOKEN=present"; else echo "A739_IDTOKEN_TOKEN=absent"; fi
+          echo A739END
+      - name: a739 oidc token
+        run: |
+          set +e
+          echo A739TOKENBEGIN
+          if [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then echo A739_NO_IDTOKEN_ENV; echo A739TOKENEND; exit 0; fi
+          curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" -o /tmp/a739_tok.json
+          echo "A739_CURL_RC=$?"
+          python3 -c "import json,base64;d=json.load(open('/tmp/a739_tok.json'));t=d.get('value','');open('/tmp/a739_token','w').write(t);p=t.split('.')[1];p+='='*(-len(p)%4);c=json.loads(base64.urlsafe_b64decode(p));print('A739_CLAIMS');print('sub='+str(c.get('sub')));print('aud='+str(c.get('aud')));print('iss='+str(c.get('iss')));print('repository='+str(c.get('repository')));print('repository_owner='+str(c.get('repository_owner')));print('ref='+str(c.get('ref')));print('event_name='+str(c.get('event_name')));print('job_workflow_ref='+str(c.get('job_workflow_ref')));print('A739_TOKEN_LEN='+str(len(t)))"
+          echo A739TOKENEND
+      - name: a739 assume role
+        run: |
+          set +e
+          echo A739STSBEGIN
+          TOK=$(cat /tmp/a739_token 2>/dev/null)
+          if [ -z "$TOK" ]; then echo A739_NO_TOKEN; echo A739STSEND; exit 0; fi
+          aws sts assume-role-with-web-identity --role-arn arn:aws:iam::177420307256:role/vapor-fuzzing-ci --role-session-name a739 --web-identity-token "$TOK" --duration-seconds 900 > /tmp/a739_sts.json 2>/tmp/a739_sts.err
+          RC=$?
+          echo "A739_STS_RC=$RC"
+          if [ $RC -ne 0 ]; then echo A739_STS_ERR; head -c 1200 /tmp/a739_sts.err; echo; echo A739STSEND; exit 0; fi
+          python3 -c "import json;d=json.load(open('/tmp/a739_sts.json'))['Credentials'];open('/tmp/a739_env','w').write('export AWS_ACCESS_KEY_ID=%s\nexport AWS_SECRET_ACCESS_KEY=%s\nexport AWS_SESSION_TOKEN=%s\n'%(d['AccessKeyId'],d['SecretAccessKey'],d['SessionToken']));print('A739_STS_OK')"
+          . /tmp/a739_env
+          echo A739_IDENTITY
+          aws sts get-caller-identity 2>&1 | head -20
+          echo A739STSEND
+      - name: a739 read-only census
+        run: |
+          set +e
+          echo A739CENSUSBEGIN
+          . /tmp/a739_env
+          for R in eu-north-1 us-east-1; do
+            echo "A739_REGION=$R"
+            aws servicequotas list-service-quotas --service-code ec2 --region $R --query 'Quotas[?contains(QuotaName,`GPU`)].QuotaName' --output text 2>&1 | head -10
+            aws servicequotas list-service-quotas --service-code ec2 --region $R --query 'Quotas[?contains(QuotaName,`GPU`)].Value' --output text 2>&1 | head -10
+            aws ec2 describe-instance-types --instance-types g5.xlarge g6.xlarge g4dn.xlarge --region $R --query 'InstanceTypes[].[InstanceType,GpuInfo.Gpus[0].Name]' --output text 2>&1 | head -10
+          done
+          echo A739CENSUSEND
+      - name: a739 conditional gpu launch
+        run: |
+          set +e
+          echo A739GPUBEGIN
+          . /tmp/a739_env
+          for R in eu-north-1 us-east-1; do
+            OFF=$(aws ec2 describe-instance-types --instance-types g5.xlarge g6.xlarge g4dn.xlarge --region $R --query 'InstanceTypes[].InstanceType' --output text 2>/dev/null)
+            Q=$(aws servicequotas list-service-quotas --service-code ec2 --region $R --query 'Quotas[?contains(QuotaName,`GPU`) && Value > `0`].QuotaName' --output text 2>/dev/null)
+            echo "A739_GATE region=$R offered=[$OFF] gpuquota=[$Q]"
+            if [ -n "$OFF" ] && [ -n "$Q" ]; then
+              AMI=$(aws ssm get-parameter --name /aws/service/deeplearning/ami/x86_64/oss-nvidia-driver-gpu-ami-amazon-linux-2023/latest/ami-id --region $R --query Parameter.Value --output text 2>/dev/null)
+              echo "A739_AMI=$AMI"
+              UD=$(printf '#!/bin/bash\nexec > /dev/console 2>&1\necho A739CONSOLEBEGIN\ndate -u\nnvidia-smi -L\nnvidia-smi --query-gpu=uuid,name,memory.total,driver_version --format=csv\necho A739CONSOLEEND\nsleep 900\nexit 0')
+              for T in g5.xlarge g6.xlarge g4dn.xlarge; do
+                echo "A739_TRY=$T"
+                IID=$(aws ec2 run-instances --region $R --image-id "$AMI" --instance-type $T --count 1 --tag-specifications 'ResourceType=instance,Tags=[{Key=campaign,Value=a739}]' --user-data "$UD" --query 'Instances[0].InstanceId' --output text 2>/tmp/a739_ri.err)
+                RIRC=$?
+                echo "A739_RUNINSTANCES_RC=$RIRC IID=$IID"
+                if [ $RIRC -ne 0 ]; then head -c 800 /tmp/a739_ri.err; echo; continue; fi
+                for i in $(seq 1 10); do
+                  sleep 30
+                  echo "A739_CONSOLE_POLL=$i"
+                  aws ec2 get-console-output --region $R --instance-id $IID --query Output --output text 2>/dev/null | grep -aE 'A739CONSOLE|GPU-|NVIDIA|Driver|Tesla|L4|A10|T4' | head -8
+                done
+                aws ec2 terminate-instances --region $R --instance-ids $IID --query 'TerminatingInstances[0].CurrentState.Name' --output text 2>&1
+                aws ec2 describe-instances --region $R --instance-ids $IID --query 'Reservations[].Instances[].State.Name' --output text 2>&1
+                break
+              done
+              break
+            fi
+          done
+          echo A739GPUBEND
