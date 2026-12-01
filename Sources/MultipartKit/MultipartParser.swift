@@ -313,6 +313,6 @@ private extension UInt8 {
     ]
 
     var isAllowedHeaderFieldNameCharacter: Bool {
-        Self.allowedHeaderFieldNameCharacterFlags[Int(self)]
+        self < Self.allowedHeaderFieldNameCharacterFlags.count && Self.allowedHeaderFieldNameCharacterFlags[Int(self)]
     }
 }

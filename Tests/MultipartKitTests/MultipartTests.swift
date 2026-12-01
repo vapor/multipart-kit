@@ -241,6 +241,20 @@ final class MultipartTests: XCTestCase {
             }
         }
     }
+
+    func testParsingInvalidHeaderNameDoesntCrash() throws {
+        let boundary = "abc123"
+        var bytes: [UInt8] = []
+        bytes += Array("--\(boundary)\r\n".utf8)
+        bytes += Array("Content-Disposition".utf8)
+        bytes += [0x80]  // non-ASCII in header name
+        bytes += Array(": form-data; name=\"x\"\r\n".utf8)
+        bytes += Array("\r\n".utf8)
+        bytes += Array("hello\r\n".utf8)
+        bytes += Array("--\(boundary)--\r\n".utf8)
+
+        XCTAssertThrowsError(try MultipartParser(boundary: boundary).execute(bytes))
+    }
 }
 
 // https://stackoverflow.com/a/54524110/1041105
